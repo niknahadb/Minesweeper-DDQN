@@ -1,10 +1,10 @@
 import numpy as np
 import random
 from SumTree import SumTree
-from keras import backend as K
-from matplotlib import pyplot as plt
+from minesweeper import HIDDEN
+from network import encode_boards
 
-                  
+
 class DoubleDQNAgent:
 
     def __init__(self, online_network, target_network, **kwargs):
@@ -45,58 +45,59 @@ class DoubleDQNAgent:
         
     
     def act(self, state):
+        """Pick a tile epsilon-greedily, masking tiles that are already revealed.
+
+        Returns (action, network input, masked Q-values). The Q-values are None
+        when exploring, since no forward pass is made.
+        """
         flattened_state = state.flatten()
         nn_state = self.reshape_state_for_net(state)
+        hidden_mask = flattened_state == HIDDEN
+
         if self.epsilon > np.random.rand():
-            # Explore but only choose hidden tiles (#9)
-            valid_actions = np.where(flattened_state == 9)[0]
-            return np.random.choice(valid_actions), nn_state, valid_actions
-        else:
-            # Exploit, but only choose hidden tiles (#9)
-            valid_actions = [0 if x == 9 else 1 for x in flattened_state]
+            return int(np.random.choice(np.where(hidden_mask)[0])), nn_state, None
 
-            q_values = self.online_network.predict(nn_state)
-
-            valid_qvalues = np.ma.masked_array(q_values, valid_actions)
-            return np.argmax(valid_qvalues), nn_state, np.squeeze(valid_qvalues)
+        # Direct call instead of predict(): far less per-call overhead for batch size 1
+        q_values = np.asarray(self.online_network(nn_state, training=False))[0]
+        masked_qvalues = np.ma.masked_array(q_values, mask=~hidden_mask)
+        return int(np.argmax(masked_qvalues)), nn_state, masked_qvalues
 
 
     def experience_replay(self):
         select_network = self.online_network
         eval_network = self.target_network
-        
+
         minibatch, tree_indices, weights = self._per_sample()
-        minibatch_new_q_values = []
+        row_idx = np.arange(len(minibatch))
 
-        for experience, tree_idx in zip(minibatch, tree_indices):
-            state, action, reward, next_state, done, nn_state, nn_next_state = experience
-            experience_new_q_values = select_network.predict(nn_state)[0]
-            if done:
-                q_update = reward
-            else:
-                valid_actions = [0 if x == 9 else 1 for x in next_state.flatten()]
+        states = np.concatenate([e[5] for e in minibatch], axis=0)
+        next_states = np.concatenate([e[6] for e in minibatch], axis=0)
+        actions = np.array([e[1] for e in minibatch])
+        rewards = np.array([e[2] for e in minibatch], dtype=np.float64)
+        dones = np.array([e[4] for e in minibatch], dtype=bool)
 
-                # SELECT function
-                predicted_qvalues = select_network.predict(nn_next_state)[0]
-                select_net_selected_action = np.argmax(np.ma.masked_array(predicted_qvalues, valid_actions))
-                
-                # EVAL function
-                eval_net_evaluated_q_value = eval_network.predict(nn_next_state)[0][select_net_selected_action]
-                q_update = reward + self.gamma * eval_net_evaluated_q_value
-            
-            # Update sum tree 
-            td_error = experience_new_q_values[action] - q_update
-            td_error = np.clip(td_error, -1, 1) # Clip for stability
-            priority = (np.abs(td_error) + self.per_epsilon)  ** self.per_alpha
+        # Three batched passes replace 3 * batch_size single-sample predictions
+        new_q_values = select_network.predict(states, verbose=0)
+        next_q_online = select_network.predict(next_states, verbose=0)
+        next_q_target = eval_network.predict(next_states, verbose=0)
+
+        # SELECT with the online network, EVAL with the target network. Splitting
+        # these two roles is what keeps maximization bias out of the bootstrap.
+        hidden_mask = np.array([e[3].flatten() == HIDDEN for e in minibatch])
+        selected_actions = np.argmax(np.ma.masked_array(next_q_online, mask=~hidden_mask), axis=1)
+        bootstrapped = next_q_target[row_idx, selected_actions]
+        q_update = np.where(dones, rewards, rewards + self.gamma * bootstrapped)
+
+        # Re-prioritize the sampled transitions by their fresh TD error
+        td_error = np.clip(new_q_values[row_idx, actions] - q_update, -1, 1)  # Clip for stability
+        priorities = (np.abs(td_error) + self.per_epsilon) ** self.per_alpha
+        for tree_idx, priority in zip(tree_indices, priorities):
             self.sumtree.update(tree_idx, priority)
-            experience_new_q_values[action] = q_update
-            minibatch_new_q_values.append(experience_new_q_values)
-        minibatch_states = np.squeeze(np.array([e[5] for e in minibatch]))
-        minibatch_new_q_values = np.array(minibatch_new_q_values, dtype=np.float64)
-        
-        select_network.train_on_batch(minibatch_states, minibatch_new_q_values, sample_weight=weights)
 
-        K.set_value(select_network.optimizer.learning_rate, self.lrate_decay_callback())
+        new_q_values[row_idx, actions] = q_update
+        select_network.train_on_batch(states, new_q_values, sample_weight=weights)
+
+        select_network.optimizer.learning_rate.assign(self.lrate_decay_callback())
 
 
     def _per_sample(self):
@@ -111,6 +112,11 @@ class DoubleDQNAgent:
             seg_end = samples_per_segment * (segment + 1)
             sample = random.uniform(seg_start, seg_end)
             (tree_index, priority, experience) = self.sumtree.get(sample)
+            # Before the buffer fills, a segment can land on a slot that was never
+            # written; resample from the whole tree rather than unpack a zero.
+            while not isinstance(experience, tuple):
+                sample = random.uniform(0, self.sumtree.total())
+                (tree_index, priority, experience) = self.sumtree.get(sample)
             tree_indices.append(tree_index)
             priorities.append(priority)
             minibatch.append(experience)
@@ -139,14 +145,7 @@ class DoubleDQNAgent:
 
     
     def reshape_state_for_net(self, state):
-        batch_size = 1
-        nn_input = np.zeros((batch_size,self.rowdim, self.coldim, 9))
-        
-        for tile_num in range(0,9):
-            idx1, idx2 = np.where(state == tile_num)
-            nn_input[0, idx1, idx2, tile_num] = 1
-        
-        return nn_input
+        return encode_boards(state)
 
     def lrate_decay_callback(self):
         # Decays NN learning rate in a piecewise-linear fashion during training
@@ -184,33 +183,24 @@ class DoubleDQNAgent:
         self.target_network.set_weights(target_network_weights)
         
     
-    def test_lrate_decay(self):
-        current_step = self.steps # Keep track of agent's current step count
-        current_lrate = self.lrate # Keep track of agent's current learn rate
-        lr_ds = self.lr_decay_steps
-        numpts = [2, 11, 11]
-        for plot_type in range(0,3):
-            step_list = []
-            for idx in range(0,len(lr_ds)-1):
-                if plot_type == 2:
-                    step_list.append(np.linspace(lr_ds[idx], lr_ds[idx+1], num=numpts[plot_type]))
-                    if idx == len(lr_ds)-2:
-                        step_list.append(np.linspace(lr_ds[-1], lr_ds[-1]*1.5, num=numpts[plot_type]))
-                else:
-                    step_list.extend(np.linspace(lr_ds[idx], lr_ds[idx+1], num=numpts[plot_type]))
-                    if idx == len(lr_ds)-2:
-                        step_list.extend(np.linspace(lr_ds[-1], lr_ds[-1]*1.5, num=numpts[plot_type]))
-            lrate = []
-            if plot_type == 2:
-                for sub_list in step_list:
-                    temp_list = []
-                    for step in sub_list:
-                       self.steps = step 
-                       temp_list.append(self.lrate_decay_callback()) 
-                    lrate.append(temp_list)
-            else:
-                for step in step_list: # Sweep through steps
-                    self.steps = step 
-                    lrate.append(self.lrate_decay_callback())
-            
-        return step_list, lrate
+    def save_model_to_disk(self, env_name, episode, timestamp):
+        path = f'model/{env_name}_model_online_{episode}_{timestamp}.weights.h5'
+        self.online_network.save_weights(path)
+        print(f'Saved online network weights to {path}')
+        return path
+
+
+    def preview_lrate_schedule(self, num_points=200):
+        """Sample the piecewise-linear LR schedule across training, for plotting.
+
+        Restores the agent's own step/lrate afterwards so this is safe to call
+        mid-training.
+        """
+        saved_steps, saved_lrate = self.steps, self.lrate
+        steps = np.linspace(0, self.lr_decay_steps[-1] * 1.2, num_points)
+        rates = []
+        for step in steps:
+            self.steps = step
+            rates.append(self.lrate_decay_callback())
+        self.steps, self.lrate = saved_steps, saved_lrate
+        return steps, np.array(rates)
