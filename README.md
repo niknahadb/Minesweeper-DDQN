@@ -4,7 +4,7 @@
 
 ## Overview
 
-I trained an AI agent using a Double Deep Q-Network (DDQN) to play Minesweeper at expert-level (16×30 grid with 99 mines). Over 25,000 games, the agent achieved a win rate of 23.6%, significantly surpassing the average human win rate of around 3%. The implementation primarily uses Python, Keras, and Tensorflow. The agent employs prioritized experience replay, precise state representations, and a specialized convolutional neural network architecture designed to preserve spatial locality, demonstrating  the feasibility and technical intricacies of applying reinforcement learning to a highly combinatorial game environment.
+A Double Deep Q-Network (DDQN) plays Minesweeper at expert level (16×30 grid with 99 mines), reaching a **24.9% win rate** — roughly 8× the ~3% average human win rate on expert. The implementation uses Python, Keras, and TensorFlow, combining prioritized experience replay, a one-hot state representation, and an all-convolutional network that preserves spatial locality across the 480 tile positions.
 
 ## Results
 
